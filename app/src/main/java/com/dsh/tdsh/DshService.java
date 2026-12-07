@@ -66,6 +66,13 @@ public class DshService extends Service {
     private static volatile Process sProcess;
 
     private volatile boolean keepRunning = true;
+    /**
+     * 推迟启动常驻服务的"代号"（见 {@link #deferServices}）。
+     *
+     * <p>每次调用自增；已排队的延迟任务醒来发现代号变了就直接退出 ——
+     * 于是"容器重启了两次"不会拉起两份服务启动序列。
+     */
+    private static volatile long sServicesGen = 0L;
     /** 由 Activity 置位：请求重启容器内的 dsh（例如 API Key 改过）。 */
     private static volatile boolean sRestartRequested = false;
 
@@ -921,19 +928,24 @@ public class DshService extends Service {
             });
 
             /*
-             * 等四组都结束。上限给 2 分钟：这些操作正常是毫秒级/百毫秒级，
-             * 超时只可能是因为存储异常 —— 超时也**继续往下走**（和以前一样：
-             * 这些前置失败不阻断启动），但日志里会明写是谁超时了。
+             * 等四组都结束。**四组共享同一个 30 秒墙钟预算**。
+             *
+             * 老写法是每组各给 30 秒 —— 逐个串着等，最坏情况 4 × 30 = 120 秒，
+             * 正是这次要消掉的"超时叠加"。可这四组是**同时**提交的，本来就在并行跑；
+             * 真正有意义的只是"整批前置最多花多久"，所以改成先算一个统一 deadline，
+             * 每次只把**剩余时间**交给 get()。
+             *
+             * <p>超时照样**继续往下走**（前置失败不阻断启动，和以前一样），
+             * 但日志里会明写是谁超时了；剩余时间不足时按 1ms 兜底 ——
+             * get() 不接受 0 或负数，那会退化成"无限等"。
              */
             java.util.concurrent.Future<?>[] groups = {fA, fB, fC, fD};
             String[] groupName = {"proot", "手机控制桥", "自带插件", "挂载点/工作区"};
+            final long deadline = System.currentTimeMillis() + PREFLIGHT_BUDGET_MS;
             for (int i = 0; i < groups.length; i++) {
                 try {
-                    /*
-                     * 上限 30 秒（原来 120 秒）。这几组都是本地文件操作，正常是毫秒级；
-                     * 真卡住（存储异常）时也不该让用户等两分钟 —— 超时照样往下走。
-                     */
-                    groups[i].get(30, java.util.concurrent.TimeUnit.SECONDS);
+                    long rem = Math.max(1L, deadline - System.currentTimeMillis());
+                    groups[i].get(rem, java.util.concurrent.TimeUnit.MILLISECONDS);
                 } catch (Throwable e) {
                     preflightLog.add("  · ⚠️ 前置任务「" + groupName[i] + "」未按时完成: "
                             + e.getClass().getSimpleName() + "\n");
@@ -941,6 +953,9 @@ public class DshService extends Service {
                 }
             }
             pool.shutdownNow();
+            /* 整批前置的真实墙钟耗时（不会超过预算；用完时说明这一步把预算吃光了） */
+            preflightLog.add("  · [启动] 前置批耗时 " + (System.currentTimeMillis() - tBoot)
+                    + "ms（共享预算 " + (PREFLIGHT_BUDGET_MS / 1000) + "s）\n");
 
             String libDir = libDirRef.get();
             if (libDir == null) libDir = new File(base, "lib").getAbsolutePath();   // 兜底：与旧行为一致
@@ -1168,15 +1183,21 @@ public class DshService extends Service {
                             appendReport("  · 模型路由：" + Env.modelRoutes(this) + "\n");
                             Log.i(TAG, "就绪: " + sUrl);
                             /*
-                             * 容器活了才去拉常驻服务。
+                             * 容器活了才去拉常驻服务 —— 但**不再立刻拉**。
                              *
-                             * 顺序很重要：服务（比如本地代理）要在容器**已经可用**之后
-                             * 才起得来；而且它得跑在 dsh web 之前或同时，
-                             * 否则"客户端先连、代理还没起来"又会回到用户抱怨的那个绕法。
+                             * 这一刻正是 WebView 开始加载 DSH 前端 bundle 的瞬间：
+                             * 服务启动要 spawn 一个 proot+bash（ptrace 监督者 + 一次
+                             * 完整容器初始化），和前端加载抢的是同一批 CPU/IO，
+                             * 用户看到的就是"界面出来了但一直在转圈"。
+                             *
+                             * 所以推到 {@link #deferServices}（{@link #SERVICES_DELAY_MS}
+                             * 之后、后台线程、低优先级）：首次加载/首帧拿到无争抢的 CPU，
+                             * 常驻服务仍然在首帧之后立刻起来 —— 用户体感上完全"还在启动中"。
+                             *
+                             * 顺序仍然成立：服务依然晚于"容器可用"，也不会晚到用户去连它。
                              */
                             deferDiagnostics(base);
-                            Services.startEnabled(DshService.this);
-                            Services.startWatchdog(DshService.this);
+                            deferServices(this);
                             /*
                              * 内核版本检测：**不占启动路径**，另起一个后台线程。
                              * 它要联网查 npm，快则几百毫秒、慢则几秒；
@@ -1506,6 +1527,71 @@ public class DshService extends Service {
 
     /** 诊断整体推迟多久（毫秒）。 */
     private static final long DIAG_DELAY_MS = 40000L;
+
+    /**
+     * 前置并行批（{@code fA/fB/fC/fD}）的**总**墙钟预算（毫秒）。
+     *
+     * <p>四组共享这一个预算，不是每组一份 —— 否则最坏情况又回到 4 × N 的叠加。
+     */
+    private static final long PREFLIGHT_BUDGET_MS = 30_000L;
+
+    /** 常驻服务推迟多久再拉（毫秒）：给 WebView 首次加载/首帧让出 CPU。 */
+    private static final long SERVICES_DELAY_MS = 8_000L;
+
+    /**
+     * 把**常驻服务**（{@link Services#startEnabled} / {@link Services#startWatchdog}）
+     * 推到后台、并且推迟，别和 WebView 的首次加载抢 CPU/ptrace。
+     *
+     * <h3>为什么（和 {@link #deferDiagnostics} 同一个道理）</h3>
+     * 这两件事原来是在"刚解析到 DSH 的 URL"那一刻**同步**调起的：那时 WebView
+     * 刚开始拉前端 bundle（长对话要 7~8 秒），而每个服务都要 spawn 一次
+     * {@code proot + bash} —— proot 是全树 ptrace 监督者，起一次就是一次真实的
+     * 容器初始化。两件事撞在一起，界面就变成"出来了但一直转圈"。
+     *
+     * <p>现在：等 {@link #SERVICES_DELAY_MS}（8 秒）—— WebView 的首次加载与首帧
+     * 已经过去，常驻服务紧接着就起（用户眼里仍然是"启动中"这一段），
+     * 而且线程优先级降到 BACKGROUND，真撞上了也是让路的那一方。
+     *
+     * <h3>三条边界</h3>
+     * <ul>
+     *   <li>服务被停（{@link #onDestroy} 把 {@code keepRunning} 置 false）→ 醒来后
+     *       <b>不再拉起</b>，也不会给已销毁的实例干活；</li>
+     *   <li>等待期间又重启了一次容器 → 上一轮的延迟任务作废，只按最后一次的
+     *       URL 就绪时刻计时（避免堆积多份）；</li>
+     *   <li>没有启用任何服务时，{@link Services#startEnabled} 自己会直接返回，
+     *       这里也不会白等一个线程去干空活（判据在 Services 侧）。</li>
+     * </ul>
+     */
+    private void deferServices(final Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext() != null
+                ? ctx.getApplicationContext() : ctx;
+        /* 只保留最后一代：新一代起来时，老的醒来发现代号变了就直接退出 */
+        final long gen = ++sServicesGen;
+        Thread t = new Thread(() -> {
+            try {
+                android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                Thread.sleep(SERVICES_DELAY_MS);
+                if (!keepRunning) return;                 // 服务已经停了：别再拉起容器进程
+                if (gen != sServicesGen) return;          // 已被更新的一轮取代
+                if (sUrl == null) return;                 // 容器没了：没什么可服务的
+                /*
+                 * 再确认一次"容器还活着"。8 秒里 dsh 完全可能崩掉并进入重启，
+                 * 那种情况下现在去 spawn proot+bash 只会和重启路径抢资源。
+                 */
+                if (!sAdopted && !isAlive()) return;
+                Services.startEnabled(app);
+                Services.startWatchdog(app);
+            } catch (InterruptedException ie) {
+                // 被打断 = 进程要走了，什么都不用做
+            } catch (Throwable e) {
+                Log.w(TAG, "延迟启动常驻服务失败（不影响 dsh 本身）", e);
+            }
+        }, "dsh-services-deferred");
+        t.setDaemon(true);
+        t.start();
+    }
 
     /**
      * 依赖布局诊断：数一数 profile 与全局安装里的「文件数 / 符号链接数」。

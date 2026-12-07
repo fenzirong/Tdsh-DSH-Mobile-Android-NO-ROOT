@@ -206,7 +206,8 @@ public final class Region {
             File npmrc = new File(rootfs, "root/.npmrc");
             String want = "registry=" + npmRegistries(c)[0] + "\n"
                     + "fetch-timeout=60000\n"
-                    + "fetch-retries=3\n";
+                    + "fetch-retries=3\n"
+                    + "node-linker=hoisted\n";
             if (npmrc.exists()) {
                 String cur = read(npmrc);
                 if (cur != null && cur.contains("registry=") && !cur.contains("dsh-mobile")) {

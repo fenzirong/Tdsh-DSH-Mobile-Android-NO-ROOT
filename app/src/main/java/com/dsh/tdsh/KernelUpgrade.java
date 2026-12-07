@@ -238,6 +238,22 @@ public final class KernelUpgrade {
          */
         String registry = Region.npmRegistries(c)[0];
         say(cb, "使用 npm 源：" + registry);
+        /*
+         * 装/升之前先把 npmrc 里的 node-linker=hoisted 补上。
+         *
+         * 为什么要做：pnpm 默认的 node_modules 是「链接树」，每个包一个符号链接；
+         * 而 Node 每 import 一次就要对链接做 lstat + realpath —— 在 proot 下这两步
+         * 每次都要 ptrace 停一次进程，实测冷启动白白多花 5~11 秒。
+         * 改成 hoisted（扁平布局）后符号链接数归零（501 → 0），
+         * DshService.preserveSymlinksPreferred() 于是自动放行
+         * NODE_OPTIONS=--preserve-symlinks，那部分 realpath 直接省掉。
+         *
+         * 写的是**宿主机视角**的 rootfs 里那份 /root/.npmrc（和 Region.applyNpmrc 同一份），
+         * 直接写盘、不穿 proot：几毫秒，且升级失败也不会留下半截配置。
+         * 幂等：已经配过 node-linker= 就原样不动，用户自己的选择优先。
+         */
+        String hoisted = ensureHoistedLinker(c);
+        if (hoisted != null) say(cb, hoisted);
         String script = "npm_config_registry=" + registry + " "
                 + npm + " install -g " + PKG + "@" + version
                 + " --no-audit --no-fund 2>&1; echo \"NPM_EXIT=$?\"";
@@ -259,6 +275,81 @@ public final class KernelUpgrade {
     private static void say(Progress cb, String line) {
         if (cb != null) {
             try { cb.onLine(line); } catch (Throwable ignore) { }
+        }
+    }
+
+    // ── node-linker=hoisted ─────────────────────────────────
+
+    /** 容器里那份 npmrc（宿主机视角；与 {@link Region#applyNpmrc} 写的是同一个文件）。 */
+    private static File npmrcFile(Context c) {
+        return new File(Env.base(c), "rootfs/root/.npmrc");
+    }
+
+    /**
+     * 确保 {@code /root/.npmrc} 里有 {@code node-linker=hoisted}（**幂等**）。
+     *
+     * <h3>为什么值得做</h3>
+     * pnpm 默认把 {@code node_modules} 铺成「链接树」—— 每个包是一个符号链接。
+     * Node 每 import 一次都要对链接做 {@code lstat + realpath}，而这两步穿过 proot
+     * 都要 ptrace 停一次进程：实测冷启动因此多花 5~11 秒。
+     * 扁平成 hoisted 之后符号链接数从 501 掉到 0，于是
+     * {@code DshService.preserveSymlinksPreferred()} 自动成立，
+     * 启动参数带上 {@code NODE_OPTIONS=--preserve-symlinks}，那部分 realpath 全省。
+     *
+     * <h3>三条刻意的取舍</h3>
+     * <ul>
+     *   <li><b>只补不改</b>：文件里已经有 {@code node-linker} 就一个字节都不动 ——
+     *       用户可能自己选了 {@code isolated}，那是他的决定；</li>
+     *   <li><b>直接写盘、不穿 proot</b>：这是宿主机就能改的纯文本，起一次容器要几百毫秒到几秒，
+     *       为一个 key=value 起容器是纯亏；</li>
+     *   <li><b>失败不上报为错误</b>：写不进去只意味着\"还是老的链接布局\"，
+     *       升级本身照常进行 —— 返回 null，调用方不做任何事。</li>
+     * </ul>
+     *
+     * @return 往进度里打的一句话；不需要做或做失败时返回 null
+     */
+    private static String ensureHoistedLinker(Context c) {
+        try {
+            File f = npmrcFile(c);
+            StringBuilder text = new StringBuilder();
+            if (f.isFile()) {
+                BufferedReader br = new BufferedReader(
+                        new InputStreamReader(new java.io.FileInputStream(f), "UTF-8"));
+                try {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        String probe = line.trim();
+                        // 注释行不算配置：`# node-linker=hoisted` 是我们自己可能写过的说明
+                        if (!probe.startsWith("#") && probe.startsWith("node-linker")) {
+                            return null;                     // 已经配过，不动
+                        }
+                        text.append(line).append('\n');
+                    }
+                } finally {
+                    br.close();
+                }
+            }
+            if (text.length() > 0 && text.charAt(text.length() - 1) != '\n') {
+                text.append('\n');
+            }
+            text.append("node-linker=hoisted\n");
+            File parent = f.getParentFile();
+            if (parent != null && !parent.isDirectory()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            java.io.OutputStream os = new java.io.FileOutputStream(f);
+            try {
+                os.write(text.toString().getBytes("UTF-8"));
+            } finally {
+                os.close();
+            }
+            Log.i(TAG, "已写入 node-linker=hoisted：" + f);
+            return "已写入 node-linker=hoisted（扁平依赖，符号链接归零 → 冷启动更快）";
+        } catch (Throwable t) {
+            // 写不进去只是慢一点，绝不阻断升级
+            Log.w(TAG, "写 node-linker=hoisted 失败（不影响升级）", t);
+            return null;
         }
     }
 

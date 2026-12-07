@@ -2551,6 +2551,12 @@ function patchDownloads() {
     (function pinRailBelowStatusBar() {
       function apply() {
         try {
+          /*
+           * 后台/息屏时不写 DOM（2026-12-07）。这一拍原来每 2 秒无条件跑：
+           * 读 #dsh-rail-btn、写 4 条内联样式 —— 后台 WebView 照样醒着烧 CPU，
+           * 而用户根本看不见那颗鲸鱼。隐藏时直接跳过，可见时逻辑一字不动。
+           */
+          if (document.hidden) return;
           var el = document.getElementById('dsh-rail-btn');
           if (!el || !(window.DshAndroid && window.DshAndroid.statusBarHeight)) return;
           var h = window.DshAndroid.statusBarHeight() || 0;
@@ -2611,6 +2617,8 @@ function patchDownloads() {
     (function padForStatusBar() {
       function apply() {
         try {
+          /* 后台/息屏时不写 DOM（同 pinRailBelowStatusBar 里的说明）。 */
+          if (document.hidden) return;
           if (!(window.DshAndroid && window.DshAndroid.statusBarHeight)) return;
           var h = window.DshAndroid.statusBarHeight() || 0;
           if (h <= 0) return;
@@ -3166,7 +3174,16 @@ function patchDownloads() {
       try { return document.querySelector('[data-dsh-boot]'); } catch (e) { return null; }
     }
     function textOf(el) {
-      try { return (el && el.innerText) || ''; } catch (e) { return ''; }
+      /*
+       * ⚠️ 用 textContent，**不要**用 innerText（2026-12-07 启动卡顿优化）。
+       *
+       * innerText 是"渲染后文本"：读它等于强迫浏览器先把 pending 的样式与布局
+       * 全部算完（仅对 #root 这一个子树也要同步 reflow）。这里每 1.2 秒读一次，
+       * 而读的时机正好是 React 启动阶段 —— 等于每 1.2 秒把首屏渲染打断一次。
+       * 我们要的只是"有没有内容 / 有没有失败文案"，textContent 是纯 DOM 树遍历，
+       * 零样式、零布局，判定结果完全够用。
+       */
+      try { return (el && (el.textContent != null ? el.textContent : el.innerText)) || ''; } catch (e) { return ''; }
     }
     /** 主界面正文 = #root 的文本**减去启动卡那一份**（启动卡在 #root 里面）。 */
     function appText() {
@@ -3206,6 +3223,30 @@ function patchDownloads() {
         return;
       }
       var waited = Date.now() - t0;
+      /*
+       * ★ 早退（2026-12-07 启动性能）：界面明明已经渲染出来了，就别再每 1.2 秒扫一遍 DOM。
+       *
+       * 判据与下面 25 秒那条**同源**（!card + 正文去空白 ≥ 12 字），门槛从 25 秒降到 3 秒：
+       * 正常机器上主界面 1~2 秒就出字了，此前要空转到第 25 秒才认 —— 中间空跑 ~20 拍，
+       * 每拍都把 #root 的文本拼一遍（长会话里这是实打实的浪费）。
+       *
+       * 没有启动卡 = 已经过了 loading 阶段，这时"有正文"就是唯一的正常信号。
+       * 报完 **return 且不再 setTimeout** —— 这一拍之后 watchdog 彻底停表。
+       *
+       * ⚠️ 这里**刻意不扫正文里的 FAIL 文案**（与下面 25 秒那条保持一致）：
+       * 会话正文里永久留着历史上的失败文案，拿它判"界面坏了"会把好界面判成坏
+       * （见上面 0.2.8.4 那次事故的说明）。FAIL 只认启动卡，以及"正文近空"时的兜底。
+       * 25s / 60s 的失败上报阈值一字未动。
+       */
+      if (!card && waited > 3000) {
+        var earlyText = appText();
+        if (earlyText.replace(/\s+/g, '').length >= 12) {
+          W.__dshBootReported = true;
+          // 界面正常 → 告诉 App 把"连续启动失败"计数清零（见 MainActivity.pageReady）
+          try { if (W.DshAndroid && W.DshAndroid.pageReady) W.DshAndroid.pageReady(); } catch (e) { }
+          return;                       // ← 停表：不再排下一拍
+        }
+      }
       if (waited > 25000) {
         var appLen = appText().replace(/\s+/g, '').length;
         if (appLen >= 12) {

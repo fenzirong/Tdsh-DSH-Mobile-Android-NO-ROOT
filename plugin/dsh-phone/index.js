@@ -222,16 +222,26 @@ export function apply(ctx) {
     }
   }
 
-  try {
-    fs.mkdirSync('/sdcard/.dsh-phone', { recursive: true })
-    fs.writeFileSync('/sdcard/.dsh-phone/plugin-loaded.txt',
-      'plugin=dsh-phone\n'
-      + 'time=' + new Date().toISOString() + '\n'
-      + 'tools=' + tools.length + '\n'
-      + 'registered=' + ok + '\n'
-      + 'failed=' + JSON.stringify(failed) + '\n'
-      + 'names=' + tools.map((t) => t.name).join(',') + '\n')
-  } catch (e) {
-    // 写不了自检文件不该让插件失效
-  }
+  // 自检文件的写入**不再占用启动关键路径**（2026-12-07）。
+  //
+  // 为什么必须改：dsh 跑在 proot 容器里，/sdcard 背后是 Android 的 FUSE/sdcardfs，
+  // 原先的 mkdirSync + writeFileSync 会在这条链上真正阻塞事件循环；而 apply()
+  // 正处在插件初始化的启动关键路径上 —— 一次慢 IO 就会拖住同步的工具注册，
+  // 连带拖慢后面的 server startup。自检结果只是给人看的，晚几十毫秒读没差别。
+  //
+  // setImmediate：把整段推迟到当前同步段（含 apply 返回、工具注册完成）之后，
+  // 再走纯异步的 mkdir → writeFile。路径、内容格式、吞错行为三者全部保持原样。
+  setImmediate(() => {
+    fs.promises.mkdir('/sdcard/.dsh-phone', { recursive: true })
+      .then(() => fs.promises.writeFile('/sdcard/.dsh-phone/plugin-loaded.txt',
+        'plugin=dsh-phone\n'
+        + 'time=' + new Date().toISOString() + '\n'
+        + 'tools=' + tools.length + '\n'
+        + 'registered=' + ok + '\n'
+        + 'failed=' + JSON.stringify(failed) + '\n'
+        + 'names=' + tools.map((t) => t.name).join(',') + '\n'))
+      .catch(() => {
+        // 写不了自检文件不该让插件失效
+      })
+  })
 }

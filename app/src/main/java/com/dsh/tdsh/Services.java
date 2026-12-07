@@ -62,6 +62,15 @@ public final class Services {
     /** 连续失败多少次就放弃自动重启（避免"崩→拉→崩"无限循环烧电）。 */
     private static final int MAX_FAILS = 5;
 
+    /**
+     * {@link #startEnabled} 的**总**预算（毫秒）。
+     *
+     * <p>单次 {@link #startLauncher} 最多等 12 秒；服务一多，串行拉起就会叠成
+     * N × 12 秒，把"启动"这段拖得很长。给一个总预算，超出的交给看护线程
+     * （{@link #CHECK_MS} 一分钟内会补），既不会无限等，也不会漏服务。
+     */
+    private static final long START_ALL_BUDGET_MS = 20_000L;
+
     private static volatile boolean sWatchdogStarted = false;
     private static volatile long sLastCheckAt = 0L;
     private static final Map<String, Integer> sFails = new ConcurrentHashMap<>();
@@ -289,18 +298,63 @@ public final class Services {
 
     // ── 看护 ────────────────────────────────────────────────
 
-    /** 容器就绪后调用：先把启用的一批拉起来。 */
+    /**
+     * 容器就绪后调用：把**启用且配了命令**的一批服务拉起来。
+     *
+     * <h3>为什么不无条件起线程</h3>
+     * 老写法先 {@code new Thread(...)}，进了线程才发现"一个启用的服务都没有" ——
+     * 一台完全不用常驻服务的机器，每次启动都白起一个线程、白读一次 prefs。
+     * 现在先筛出待启动清单：**空清单直接返回，连线程都不建**。
+     *
+     * <h3>为什么串行、并且给一个总预算</h3>
+     * 每个 {@link #ensure} 都要 spawn 一次 {@code proot + bash}（proot 是全树 ptrace
+     * 监督者，一次启动就是一次真实容器初始化）。并行拉起 N 个只会互相抢 CPU，
+     * 所以这里**保持串行**；但单次最多在 {@link #startLauncher} 里等 12 秒，
+     * 服务一多就会叠成 N × 12 秒。因此再套一个总预算 {@link #START_ALL_BUDGET_MS}：
+     * 超了就把剩下的留给看护线程（一分钟内它会重试），不在这里无限耗着。
+     *
+     * <p>线程是 daemon、优先级 BACKGROUND —— 这一批本来就该让着界面。
+     */
     public static void startEnabled(final Context c) {
-        final Context app = c.getApplicationContext();
-        new Thread(() -> {
-            List<Item> list = load(app);
-            if (list.isEmpty()) return;
-            for (Item it : list) {
-                if (!it.enabled) continue;
-                String r = ensure(app, it);
-                Log.i(TAG, "启动常驻服务 [" + it.name + "]: " + r);
+        if (c == null) return;
+        final Context app = c.getApplicationContext() != null
+                ? c.getApplicationContext() : c;
+        /* 先筛：只保留真正要拉的（启用的 + 有命令的） */
+        final List<Item> todo = new ArrayList<>();
+        for (Item it : load(app)) {
+            if (!it.enabled) continue;
+            if (it.cmd == null || it.cmd.trim().isEmpty()) continue;
+            todo.add(it);
+        }
+        if (todo.isEmpty()) {
+            Log.i(TAG, "没有启用的常驻服务，跳过启动");
+            return;                                  // 空清单：连线程都不建
+        }
+        Thread t = new Thread(() -> {
+            try {
+                android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            } catch (Throwable ignore) { }
+            final long deadline = System.currentTimeMillis() + START_ALL_BUDGET_MS;
+            int skipped = 0;
+            for (Item it : todo) {
+                if (System.currentTimeMillis() >= deadline) {
+                    skipped++;
+                    continue;                        // 预算用完：剩下的交给看护线程
+                }
+                try {
+                    String r = ensure(app, it);
+                    Log.i(TAG, "启动常驻服务 [" + it.name + "]: " + r);
+                } catch (Throwable e) {
+                    Log.w(TAG, "启动常驻服务失败 [" + it.name + "]", e);
+                }
             }
-        }, "dsh-svc-start").start();
+            if (skipped > 0) {
+                Log.w(TAG, "启动预算用完，" + skipped + " 个服务留给看护线程稍后重试");
+            }
+        }, "dsh-svc-start");
+        t.setDaemon(true);
+        t.start();
     }
 
     /**

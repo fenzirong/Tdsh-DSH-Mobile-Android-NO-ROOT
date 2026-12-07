@@ -59,10 +59,21 @@ public final class TawcrootGate {
         return c.getSharedPreferences(DshService.PREFS, Context.MODE_PRIVATE);
     }
 
-    /** 用户选定的运行方式；默认 PRoot（兼容优先）。 */
+    /**
+     * 用户选定的运行方式；默认 tawcroot，但这是一个**带安全闸门的默认**。
+     *
+     * <p>首次启动时 {@link #ensureUsable} 会先跑 6 项探针自检（硬链接 / 符号链接 /
+     * execve / {@code /proc} / {@code /sdcard} 绑定 / pnpm），全过才真正启用 tawcroot ——
+     * 收益是省掉 PRoot 那条 ptrace 往返链（真机冷启动约快 3 倍）。任一项失败、二进制缺失、
+     * 或内核在 seccomp + SIGSYS 上直接把探针挂住（25 秒超时），都会交给 {@link #fallback}
+     * 把 {@code runtime_mode} **永久**改写成 {@code proot} 并记下原因，之后的启动
+     * 直接走 PRoot 不再重试 —— 直到用户在设置页手动重测，或 App 升级换了 versionCode。
+     *
+     * <p>只有连 SharedPreferences 都读不出来的极端情况，才用 PRoot 作最终兜底值。
+     */
     public static String mode(Context c) {
         try {
-            return prefs(c).getString(KEY_MODE, Env.RT_PROOT);
+            return prefs(c).getString(KEY_MODE, Env.RT_TAWCROOT);
         } catch (Throwable t) {
             return Env.RT_PROOT;
         }
@@ -99,10 +110,20 @@ public final class TawcrootGate {
     /** 自检失败 → 永久回落（直到用户手动重测或 App 升级）。 */
     static void fallback(Context c, String why) {
         try {
-            prefs(c).edit()
+            SharedPreferences.Editor e = prefs(c).edit()
                     .putString(KEY_MODE, Env.RT_PROOT)
-                    .putString(KEY_GATE, "fail:" + why)
-                    .apply();
+                    .putString(KEY_GATE, "fail:" + why);
+            /*
+             * 把 versionCode 一起写死成"当前版本已判定"：否则下一个
+             * versionCode 仍读到 -1，等于每个版本都要再撞一次同样的
+             * 不兼容内核（多花一次 25 秒）。versionCode 读不到就算了 ——
+             * 回落本身不能因为查版本号失败而不生效。
+             */
+            try {
+                e.putInt(KEY_GATE_VC, c.getPackageManager()
+                        .getPackageInfo(c.getPackageName(), 0).versionCode);
+            } catch (Throwable ignore) { }
+            e.apply();
         } catch (Throwable ignore) { }
         Env.sRuntime = Env.RT_PROOT;
     }
@@ -158,6 +179,17 @@ public final class TawcrootGate {
             final int vc = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
             SharedPreferences sp = prefs(c);
             if (sp.getInt(KEY_GATE_VC, -1) == vc && "ok".equals(sp.getString(KEY_GATE, null))) {
+                /*
+                 * 本版本已验过 —— 但结论是缓存的，二进制却可能是活的：
+                 * 用户清过 bin/、包被外部工具重装、或 /data 被清掉一半时，
+                 * 这里如果直接返回 null，后续每次 containerCommand() 都会
+                 * exec 一个不存在的文件，表现为"莫名其妙起不来"。
+                 * 所以先确认可执行，缺了就重装一次，装不上才回落。
+                 */
+                File tb = Env.tawcrootBin(base);
+                if (!tb.canExecute() && !install(c, base)) {
+                    return "tawcroot 二进制不可执行且重装失败（bin 目录被清？）";
+                }
                 return null;                      // 本版本已验过，直接用
             }
             if (!install(c, base)) return "tawcroot 二进制没装上（assets 缺失？）";
@@ -167,7 +199,13 @@ public final class TawcrootGate {
              * containerCommand() 都走 tawcroot 分支。
              */
             Env.sRuntime = Env.RT_TAWCROOT;
-            String out = Env.execInContainer(c, PROBE, 120000L, null);
+            /*
+             * 25 秒而不是 2 分钟：探针本身几秒就该跑完。真跑满 25 秒只可能是
+             * 内核在 seccomp + SIGSYS 上把进程挂住了（不兼容的老内核 / 被厂商
+             * 打过补丁的过滤器不许装），这种情况下等 2 分钟纯属让用户盯着
+             * 启动画面发呆 —— 快速回落 PRoot 才是对的选择。
+             */
+            String out = Env.execInContainer(c, PROBE, 25000L, null);
             if (out == null) {
                 return "探针没有输出（tawcroot 起不来 / 超时）";
             }

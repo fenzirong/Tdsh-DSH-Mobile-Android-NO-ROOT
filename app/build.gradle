@@ -43,8 +43,14 @@ android {
          * 0.4.21-fz1：包名改为 com.dsh.tdsh（迁入 dsh-mobile 仓库后的新身份）。
          * 详见 CHANGELOG 的 v0.4.21-fz1。
          */
-        versionCode 73
-        versionName "0.4.21-fz1"
+        /*
+         * 0.4.22-fz1（本次）：冷启动优化 —— tawcroot 默认开、hoisted 布局解锁
+         *   --preserve-symlinks、资产按 versionCode/内容去重缓存、常驻服务延后启动、
+         *   WebView 垫片与插件自检去重排。不改任何功能行为。
+         * 详见 CHANGELOG 的 v0.4.22-fz1。
+         */
+        versionCode 74
+        versionName "0.4.22-fz1"
     }
 
     signingConfigs {

@@ -245,6 +245,179 @@ public final class Env {
         return dst;
     }
 
+    // ══════════ 冷启动去重：版本戳 + 内容比对 ══════════
+    //
+    // 【为什么需要这两个小工具】下面的 prepareProot / installPhoneTools 每次冷启动都会跑，
+    // 原来一律"解 asset → 写盘 → chmod"。而这两处装的都是**随 APK 固定的资产**
+    // （proot、依赖库、loader、phone CLI、AGENTS.md）：版本没变时，
+    // 那份工作一秒都没必要重做，只是白写盘、白刷页缓存。
+    // 判据分两种，各有用处：
+    //   · 版本戳（versionCode）—— proot 那套是几百 KB 的二进制，逐字节比对不如
+    //     "本版本已解过 + 文件都在 + 可执行"快，思路与 installPhonePlugin 的
+    //     bundled_plugin_vc 一致；
+    //   · 内容比对 —— phone CLI 只有几 KB，逐字节比一遍比"信版本戳"更稳
+    //     （改了 asset 但忘了升 versionCode 也不会漏更新）。
+
+    /** 读版本戳文件里的 versionCode；读不到/内容不合法一律返回 -1。 */
+    private static int readStamp(File f) {
+        String s = readText(f).trim();
+        if (s.isEmpty()) return -1;
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException nfe) {
+            return -1;
+        }
+    }
+
+    /**
+     * 写版本戳（十进制 versionCode + 换行）。
+     *
+     * <p>先写 {@code .new} 再 rename：中途被杀掉不会留下"半颗数字"，
+     * 否则 {@link #readStamp} 读到非法值（回到 -1）会白解一遍。
+     */
+    private static void writeStamp(File f, int vc) {
+        File tmp = new File(f.getAbsolutePath() + ".new");
+        try {
+            try (OutputStream os = new FileOutputStream(tmp)) {
+                os.write((vc + "\n").getBytes(StandardCharsets.UTF_8));
+            }
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+            Os.rename(tmp.getAbsolutePath(), f.getAbsolutePath());
+        } catch (Throwable t) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
+    /** 目录里至少有一个条目（用来判断 {@code lib/} 是不是真解出来了）。 */
+    private static boolean hasAnyChild(File dir) {
+        if (dir == null || !dir.isDirectory()) return false;
+        File[] kids = dir.listFiles();
+        return kids != null && kids.length > 0;
+    }
+
+    /**
+     * 文件的权限位（只有 0777 那 9 位）；问不出来返回 -1。
+     *
+     * <p>用 {@code Os.lstat} 而不是 {@code File.lastModified()} 之类：
+     * 这里要的是**精确的 mode**，{@code canExecute()} 只能回答"自己能不能执行"，
+     * 分不清 0700 与 0755 —— 而容器里的 {@code phone} 是按 0755 装的。
+     */
+    private static int modeOf(File f) {
+        try {
+            return android.system.Os.lstat(f.getAbsolutePath()).st_mode & 0777;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * 确认文件存在、权限位是 {@code mode}，并且真的可执行。
+     *
+     * <p>顺序很重要：先看 mode 对不对（一次 lstat），不对才 chmod（一次系统调用）；
+     * chmod 之后仍不可执行（比如文件所在分区挂了 noexec、或被杀软拦了）就返回 false，
+     * 让调用方走完整解压 —— 那种情况下重写一遍至少能试出真原因。
+     */
+    private static boolean execOk(File f, int mode) {
+        if (!f.isFile()) return false;
+        if (modeOf(f) == mode) return f.canExecute();
+        try {
+            Os.chmod(f.getAbsolutePath(), mode);
+        } catch (Throwable ignore) { }
+        return modeOf(f) == mode || f.canExecute();
+    }
+
+    /**
+     * asset 的内容是否和磁盘上的文件**完全一致**。
+     *
+     * <p>分块对读，长度不同立刻结束；读不出来一律当"不一致"（宁可多写一次）。
+     */
+    private static boolean assetUpToDate(Context c, String asset, File dst) {
+        if (dst == null || !dst.isFile()) return false;
+        InputStream in = null;
+        InputStream fis = null;
+        try {
+            in = c.getAssets().open(asset);
+            fis = new FileInputStream(dst);
+            byte[] a = new byte[8192];
+            byte[] b = new byte[8192];
+            while (true) {
+                int na = readChunk(in, a);
+                int nb = readChunk(fis, b);
+                if (na != nb) return false;
+                if (na <= 0) return true;             // 两边同时读完
+                for (int i = 0; i < na; i++) {
+                    if (a[i] != b[i]) return false;
+                }
+            }
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try { if (in != null) in.close(); } catch (Throwable ignore) { }
+            try { if (fis != null) fis.close(); } catch (Throwable ignore) { }
+        }
+    }
+
+    /** 尽量读满一块；到 EOF 返回实际读到的字节数（0 = 已读完）。 */
+    private static int readChunk(InputStream in, byte[] buf) throws java.io.IOException {
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n <= 0) break;
+            off += n;
+        }
+        return off;
+    }
+
+    /**
+     * 装 asset 到 dst，但**只在内容或可执行位不对时才动盘**。
+     *
+     * <p>写盘仍走 {@link #installAsset} 的 tmp+rename 路径（避免 ETXTBSY），
+     * 落盘 mode 是 0700，内容一致但需要别的 mode 时只补 chmod。
+     *
+     * @return true 表示这次真的写了盘（给日志/统计用）
+     */
+    private static boolean installAssetIfChanged(Context c, String asset, File dst, int mode) throws Exception {
+        boolean same = assetUpToDate(c, asset, dst);          // 只比对一次，别读两遍
+        if (same) {
+            /*
+             * 内容已经对：此时最多只需修权限（execOk 内部按需 chmod），
+             * 绝不落盘 —— 对正在被执行的文件还能省掉一次 rename。
+             */
+            execOk(dst, mode);
+            return false;
+        }
+        installAsset(c, asset, dst);                          // 内含 chmod 0700 + 原子 rename
+        if (mode != 0700) Os.chmod(dst.getAbsolutePath(), mode);
+        return true;
+    }
+
+    /**
+     * 写一个**非可执行**的 asset（说明文档之类），内容一样就不动盘。
+     *
+     * <p>刻意不用 {@link #installAsset}：那条路会顺手 chmod 0700，
+     * 而 AGENTS.md 是给 agent 读的正常文件，不该被改成"仅自己可执行"的怪权限。
+     * 这里保持原实现的写法（直接覆盖），只是先比对一次内容。
+     *
+     * @return true 表示这次真的写了盘
+     */
+    private static boolean writeAssetIfChanged(Context c, String asset, File dst) throws Exception {
+        if (assetUpToDate(c, asset, dst)) return false;
+        File parent = dst.getParentFile();
+        if (parent != null) //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        try (InputStream in = c.getAssets().open(asset);
+             OutputStream os = new FileOutputStream(dst)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        }
+        return true;
+    }
+
     /**
      * 清理残留的容器进程。
      *
@@ -305,31 +478,105 @@ public final class Env {
      * 把 proot、它的两个依赖库、以及 loader 解到沙箱。
      * 幂等：已存在就覆盖（文件很小）。
      *
+     * <h3>快速路径（按 versionCode 缓存）</h3>
+     * 这套东西**随 APK 完全固定**，而本方法每次冷启动都被调用两次
+     * （MainActivity 自检一次、DshService 起服务一次）。原实现每次都：
+     * 4 次 {@code assets.open} + 写盘 + 4 次 {@code Os.chmod} ——
+     * proot 与 loader 各几百 KB，库目录还有若干 .so，纯属白干。
+     *
+     * <p>所以记一个版本戳（{@code base/.proot_vc}，与
+     * {@code installPhonePlugin} 的 {@code bundled_plugin_vc} 同一套思路），
+     * 四样同时成立就直接返回：
+     * <ul>
+     *   <li>戳里的 versionCode == 当前 APK 的 versionCode；</li>
+     *   <li>{@code proot}、{@code libexec/loader} 都在；</li>
+     *   <li>{@code lib/} 是个**非空**目录（不是上次解压半路留下的空壳）；</li>
+     *   <li>{@code proot} 与 {@code loader} 都还能执行（chmod 丢了就补，见下）。</li>
+     * </ul>
+     *
+     * <p>四个判据缺一不可：只按版本戳会漏掉"用户清了缓存/容器被删了一半"，
+     * 只按文件存在会漏掉"APK 升级带了新 proot"。
+     *
      * @return 库目录路径（供 LD_LIBRARY_PATH）
      */
     public static String prepareProot(Context c, File base) throws Exception {
         File libDir = new File(base, "lib");
         File tmpDir = new File(base, "tmp");
         File libexec = new File(base, "libexec");
-        //noinspection ResultOfMethodCallIgnored
-        libDir.mkdirs();
-        //noinspection ResultOfMethodCallIgnored
-        tmpDir.mkdirs();
-        //noinspection ResultOfMethodCallIgnored
-        libexec.mkdirs();
+        File proot = new File(base, "proot");
+        File loader = new File(libexec, "loader");
+        /*
+         * 目录创建本身也要幂等：mkdirs() 在已存在时只是一次 stat，
+         * 但这里仍先判存在，省掉 syscall —— 这条路径每次启动都走。
+         */
+        if (!libDir.isDirectory()) //noinspection ResultOfMethodCallIgnored
+            libDir.mkdirs();
+        if (!tmpDir.isDirectory()) //noinspection ResultOfMethodCallIgnored
+            tmpDir.mkdirs();
+        if (!libexec.isDirectory()) //noinspection ResultOfMethodCallIgnored
+            libexec.mkdirs();
 
-        installAsset(c, "proot", new File(base, "proot"));
+        File stamp = new File(base, PROOT_VC_STAMP);
+        if (prootFastPathOk(c, stamp, libDir, proot, loader)) {
+            return libDir.getAbsolutePath();
+        }
+
+        installAsset(c, "proot", proot);
         String[] libs = c.getAssets().list("libs");
         if (libs != null) {
             for (String n : libs) installAsset(c, "libs/" + n, new File(libDir, n));
         }
-        installAsset(c, "loader", new File(libexec, "loader"));
+        installAsset(c, "loader", loader);
         try {
             installAsset(c, "loader32", new File(libexec, "loader32"));
         } catch (Throwable ignore) {
             /* 32 位 loader 可选 */
         }
+        /*
+         * 只有**整套都解完**才写戳。中途抛异常（磁盘满、被系统杀掉）时戳不存在，
+         * 下次启动照样走完整解压 —— 不会把"解了一半"当成"已完成"。
+         */
+        try {
+            writeStamp(stamp, versionCodeOf(c));
+        } catch (Throwable ignore) {
+            /* 戳写不进去只是下一版多解一次，不影响运行 */
+        }
         return libDir.getAbsolutePath();
+    }
+
+    /** {@link #prepareProot} 的版本戳文件名（在 {@code base} 下）。 */
+    private static final String PROOT_VC_STAMP = ".proot_vc";
+
+    /** 当前 APK 的 versionCode；查不到返回 -1（等于"永不命中缓存"）。 */
+    private static int versionCodeOf(Context c) {
+        try {
+            return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /**
+     * proot 那套是否已经**完整解好且本版本没变**（判据见 {@link #prepareProot}）。
+     *
+     * <p>顺带补权限：某些机型上 App 升级/清理会重置文件 mode，
+     * 那时内容对但不 {@code canExecute()} —— 补一次 chmod 比重新解一遍便宜得多。
+     */
+    private static boolean prootFastPathOk(Context c, File stamp,
+                                          File libDir, File proot, File loader) {
+        try {
+            int vc = versionCodeOf(c);
+            if (vc < 0) return false;
+            if (readStamp(stamp) != vc) return false;
+            if (!hasAnyChild(libDir)) return false;
+            /*
+             * 一律按 0700 装（见 installAsset 的 chmod）；
+             * execOk 只在 mode 不对时才 chmod，所以命中缓存时全是 lstat 级别的读取。
+             */
+            return execOk(proot, 0700) && execOk(loader, 0700);
+        } catch (Throwable t) {
+            return false;                                     // 任何疑问都走完整解压
+        }
     }
 
     /** 注入 proot 需要的全部环境变量。 */
@@ -2049,22 +2296,30 @@ public final class Env {
      *   · /run/dsh-phone       —— token 的挂载点
      *   · 工作区里的 AGENTS.md  —— 告诉 agent 这个能力怎么用（已存在则不覆盖）
      *
-     * 幂等，每次启动都会重写（文件很小）。
+     * <p><b>幂等，但不再"每次都重写"</b>（2026-12 冷启动去重）：
+     * 下面这几个文件都是**随 APK 固定的静态资产**（{@code assets/phone-cli.js}、
+     * {@code assets/AGENTS.md}），内容只随版本变。原实现每次启动都重写两份 CLI
+     * + 两份 AGENTS.md，纯属白写盘。现在改成**逐字节比对，内容一致就跳过**：
+     * <ul>
+     *   <li>比内容而不是只看 versionCode —— 改了 asset 忘了升版本号也不会漏更新；</li>
+     *   <li>可执行位单独检查：内容对但 chmod 丢了，只补 chmod，不重写文件；</li>
+     *   <li>动态行为**一个不省**：{@code shouldWriteAgents} 的"只覆盖我们自己写的那份"
+     *       仍然照常判断，容器 token（{@code VScreen.writeContainerToken}）
+     *       与 {@code run/dsh-phone} 目录仍每次都确保存在。</li>
+     * </ul>
      */
     public static void installPhoneTools(Context c, File base) {
         try {
             File rootfs = new File(base, "rootfs");
             File binDir = new File(rootfs, "usr/local/bin");
-            //noinspection ResultOfMethodCallIgnored
-            binDir.mkdirs();
+            if (!binDir.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                binDir.mkdirs();
+            /*
+             * 容器内那份 CLI：内容一样就只校验 0755，不重写。
+             * 其余可执行位相关的事都在 installAssetIfChanged 里（含 ETXTBSY 安全的 rename）。
+             */
             File cli = new File(binDir, "phone");
-            try (InputStream in = c.getAssets().open("phone-cli.js");
-                 OutputStream os = new FileOutputStream(cli)) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-            }
-            Os.chmod(cli.getAbsolutePath(), 0755);
+            installAssetIfChanged(c, "phone-cli.js", cli, 0755);
 
             //noinspection ResultOfMethodCallIgnored
             new File(rootfs, "run/dsh-phone").mkdirs();
@@ -2083,16 +2338,10 @@ public final class Env {
              */
             try {
                 File nativeBin = new File(base, "native/bin");
-                //noinspection ResultOfMethodCallIgnored
-                nativeBin.mkdirs();
+                if (!nativeBin.isDirectory()) //noinspection ResultOfMethodCallIgnored
+                    nativeBin.mkdirs();
                 File nativeCli = new File(nativeBin, "phone");
-                try (InputStream in = c.getAssets().open("phone-cli.js");
-                     OutputStream os = new FileOutputStream(nativeCli)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                }
-                Os.chmod(nativeCli.getAbsolutePath(), 0755);
+                installAssetIfChanged(c, "phone-cli.js", nativeCli, 0755);
             } catch (Throwable t) {
                 android.util.Log.w("DSH_ENV", "预置原生 phone CLI 失败（不影响容器内那份）", t);
             }
@@ -2104,6 +2353,8 @@ public final class Env {
              * 而那个守护从 0.3.2 起**每个请求都校验 X-Token**（原来是绑所有网卡 + 零鉴权）。
              * token 本身不含任何外部凭据，只是一个"访问本机回环"的口令；
              * 每次容器启动重写一次，用户清过容器也不会丢。
+             *
+             * ⚠️ 这是**动态**内容（token 每次可能不同），所以照旧每次都写，不做去重。
              */
             VScreen.writeContainerToken(c, base);
 
@@ -2116,15 +2367,11 @@ public final class Env {
              *
              * 改法：**只覆盖我们自己写的那份**。判断依据是文件里有我们的固定标题；
              * 用户自己写的 / 改过的 AGENTS.md 不含这个标记，原样保留，绝不覆盖。
+             * 内容一致时连写都不用写（writeAssetIfChanged 内比对）。
              */
             File agents = new File(SDCARD_HOST + "/" + TEST_DIR_NAME, "AGENTS.md");
             if (shouldWriteAgents(agents)) {
-                try (InputStream in = c.getAssets().open("AGENTS.md");
-                     OutputStream os = new FileOutputStream(agents)) {
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-                }
+                writeAssetIfChanged(c, "AGENTS.md", agents);
             }
 
             /*
@@ -2133,18 +2380,13 @@ public final class Env {
              * 为什么必须：放在工作区里的 AGENTS.md 只对那个工作区生效。
              * 用户一旦把工作区切到别处（例如 /sdcard/Download），
              * agent 就看不到"手机操作"这份说明 —— 能力等于消失了。
-             * 全局位置对**所有工作区**生效，这份每次覆盖以保证是最新版。
+             * 全局位置对**所有工作区**生效，这份仍保证是最新版（内容变了才重写）。
              */
             File globalAgents = new File(rootfs, "root/.dsh/AGENTS.md");
             File globalDir = globalAgents.getParentFile();
-            if (globalDir != null) //noinspection ResultOfMethodCallIgnored
+            if (globalDir != null && !globalDir.isDirectory()) //noinspection ResultOfMethodCallIgnored
                 globalDir.mkdirs();
-            try (InputStream in = c.getAssets().open("AGENTS.md");
-                 OutputStream os = new FileOutputStream(globalAgents)) {
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
-            }
+            writeAssetIfChanged(c, "AGENTS.md", globalAgents);
         } catch (Throwable t) {
             android.util.Log.e("DSH_ENV", "installPhoneTools failed", t);
         }

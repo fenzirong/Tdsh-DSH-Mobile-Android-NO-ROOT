@@ -64,7 +64,47 @@ foreach ($p in $plugins) {
     # 留一个未跟踪的构建产物很容易被误提交。
     $tgz = Join-Path $env:TEMP $file
     if (Test-Path $tgz) { Remove-Item $tgz -Force }
-    & tar.exe -czf $tgz -C $stage package
+    $tarTmp = Join-Path $env:TEMP ($file + '.tar')
+    $cand = @((Join-Path $env:TEMP ($file + '.libarchive.gz')), (Join-Path $env:TEMP ($file + '.node.gz')))
+    foreach ($c in @($tarTmp) + $cand) { if (Test-Path $c) { Remove-Item $c -Force } }
+
+    # tar.exe 的 -z 默认只到 gzip 级别 6。要更小就得显式抬到 9，而 level 9
+    # 有两条路，实测体积并不一样（同一份 18KB tar，libarchive 压 6368 字节，
+    # node 自带 zlib 压 6547 字节），所以两条都生成，取更小的那个：
+    #   A) tar.exe --options gzip:compression-level=9 -czf   ← libarchive 自己压
+    #   B) tar.exe -cf 出裸 tar + node zlib.gzipSync(buf,{level:9})
+    # 两条都不可用（比如没有 node、这个 tar.exe 也不认 gzip 选项）才回退
+    # tar.exe -czf：产物依然正确，只是回到级别 6。
+    $built = @()
+    & tar.exe --options gzip:compression-level=9 -czf $cand[0] -C $stage package 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $cand[0])) { $built += $cand[0] }
+
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if ($node) {
+        & tar.exe -cf $tarTmp -C $stage package
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $tarTmp)) {
+            # JS 里一律用单引号：Windows PowerShell 5.1 把变量传给原生命令时
+            # 会吞掉双引号，写成 require("fs") 到 node 那边就成了 require(fs)。
+            $js = "const fs=require('fs'),z=require('zlib');" +
+                  "const b=fs.readFileSync(process.argv[1]);" +
+                  "fs.writeFileSync(process.argv[2],z.gzipSync(b,{level:9}));"
+            & $node.Source -e $js $tarTmp $cand[1]
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $cand[1])) { $built += $cand[1] }
+        }
+    }
+
+    if ($built.Count -eq 0) {
+        Write-Host '  level-9 两条路都不可用，回退 tar.exe -czf（gzip 6）'
+        & tar.exe -czf $tgz -C $stage package
+    } else {
+        $best = $built | Sort-Object { (Get-Item $_).Length } | Select-Object -First 1
+        Copy-Item $best $tgz -Force
+        $report = ($built | ForEach-Object { "$([System.IO.Path]::GetFileName($_))=$((Get-Item $_).Length)" }) -join ' , '
+        Write-Host "  gzip level 9 候选: $report → 选用 $([System.IO.Path]::GetFileName($best))"
+    }
+
+    # staging 用的裸 tar 和落选的候选包一律清掉，别在 TEMP 里留垃圾。
+    foreach ($c in @($tarTmp) + $cand) { if (Test-Path $c) { Remove-Item $c -Force } }
     if (-not (Test-Path $tgz)) { throw "打包失败: $file" }
 
     # 旧的同名 tgz 必须清掉：留着会被误以为仍然生效

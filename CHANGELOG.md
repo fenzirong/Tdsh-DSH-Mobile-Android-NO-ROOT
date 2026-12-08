@@ -6,6 +6,83 @@
 
 ---
 
+## v0.4.23-fz1
+
+（`versionCode 74 → 75`。**只动体积与开屏观感，不改任何功能行为** —— 同签名，可直接覆盖安装，
+容器、API Key、白名单都不动。）
+
+主题：**把包瘦下来，把开屏做漂亮**。三处减法（R8 收缩、WebP 重编码、插件包重压）+ 一处重写（开屏动画）。
+
+| 改动 | 省在哪 | 代价 |
+| --- | --- | --- |
+| `release` 开 R8 收缩（不混淆）+ 资源裁剪 | 第三方死代码与无引用资源整片消失 | 构建慢一点；靠 `-dontobfuscate` 保证反射调用不受影响 |
+| 悬浮球 9 张 WebP 重编码 | 1,140.8 KB → 185.6 KB，立省 955 KB | 无（透明通道完整保留） |
+| 内置插件包与分享/源码包重压 | 同样的内容，更小的 `tar.gz` / `zip` | 打包脚本多花几秒 |
+| 开屏动画重写为 Orbital Precision | 收尾 600ms → 380ms，等待期降功耗 | 无 |
+
+### ① APK 体积大幅压缩（R8 只收缩、不混淆）
+
+`release` 打开 `minifyEnabled true` + `shrinkResources true`，同时新增 `app/proguard-rules.pro`。
+
+关键决定是**关掉三件事里的第三件**：R8 = shrinking + optimization + obfuscation，这里只开前两件。
+`-dontobfuscate` 把混淆彻底关掉，所以类名/方法名一个都不变：
+
+- `DshAndroid` 那 **23 个 `@JavascriptInterface`** 方法全名保留 —— WebView 的
+  `addJavascriptInterface` 是按「字符串 + 反射」找方法的，一旦改名就是"能编译、装得上、点了没反应"；
+- App 自己所有类（`-keep class com.dsh.tdsh.** { *; }`）整包保留，体积代价远小于踩坑概率。
+
+既然不混淆，R8 的价值就纯粹在**删第三方死代码**：
+
+| 来源 | 被裁掉的部分 |
+| --- | --- |
+| `commons-compress` 1.26.2 | 只为解 rootfs 的 `.tar.gz`，7z / xz / zstd / brotli / arj 等格式实现成片消失 |
+| `androidx.core` 1.13.1 | 只为 `FileProvider`，Notification / Location / Text / Widget 等组件全部剪掉 |
+| `kotlin-stdlib` | Shizuku 带进来的，未用到的扩展函数一并清除 |
+
+配套还有三处：`resourceConfigurations` 只留 `zh` / `en`（其余语种资源不进包）、
+打包时排除冗余 `META-INF`、以及去掉 Kotlin 元数据。收缩规则用
+`proguard-android-optimize.txt`（带 optimize 规则，做方法内联与常量折叠）而不是只有 shrink 的
+`proguard-android.txt`。
+
+### ② 悬浮球素材瘦身 83.7%
+
+9 张 `ball_s01.webp` … `ball_s09.webp` 全部重编码：
+
+| | 之前 | 之后 | 差 |
+| --- | --- | --- | --- |
+| 9 张合计 | 1,140.8 KB | 185.6 KB | **-955 KB（-83.7%）** |
+
+**透明通道完整保留** —— 这些是悬浮球的圆形素材，去掉 alpha 就直接变方块，所以编码参数是按
+"有损但保住 alpha"那一档定的，不是无脑拉低质量。
+
+### ③ 压缩包优化
+
+- `plugin/build-tgz.ps1` 升级到 **gzip level 9**，并且**自动择优重建**内置插件包：
+  `tar.exe -z` 默认只到 level 6，脚本会生成 level 9 候选、比对体积后选用更小的那个，再替换内置资产；
+- `tools/make-share-package.ps1` / `tools/make-source-package.ps1` 的 `Compress-Archive`
+  统一加 `-CompressionLevel Optimal`。
+
+内置的两个 tgz（`dsh-phone-1.0.5.tgz`、`dsh-phone-files-1.0.2.tgz`）因此被重压了一遍。
+
+### ④ 全新开屏启动动画（Orbital Precision）
+
+`TdshSplashView` 整个重写，四个阶段：
+
+| 阶段 | 时间 | 内容 |
+| --- | --- | --- |
+| 1 核心点火 | 0 – 450ms | 柔和径向辉光从中心绽放，鲸鱼标 0.72 → 1.0 带轻微回弹 |
+| 2 双环与字标 | 300 – 1050ms | 64dp 外环（12 道刻度）画入、52dp 内弧 SweepGradient 扫入、字标浮起 |
+| 3 低功耗呼吸 | 就绪前 | `invalidate()` 节流到 **20fps**，内弧 2.8s/圈缓掠，呼吸感不靠满帧硬撑 |
+| 4 收尾 | `collapse()` | **380ms**（原 600ms）60fps 全速，环外扩 1.0 → 1.28 并淡出 |
+
+两个硬约束：
+
+- **不卡死、不抢容器 CPU**：等待期降到 20fps，只有用户真正盯着看的前奏与收尾跑满 60fps；
+- **全链路零分配 `onDraw`**：画笔、`Path`、几何缓存全部是成员字段复用，逐帧不 new 任何对象，
+  避免开屏这段最敏感的窗口里触发 GC。
+
+---
+
 ## v0.4.22-fz1
 
 （`versionCode 73 → 74`。**只动冷启动路径，不改任何功能行为** —— 同签名，可直接覆盖安装，

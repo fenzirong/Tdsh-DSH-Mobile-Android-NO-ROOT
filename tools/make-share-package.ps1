@@ -61,7 +61,7 @@ Write-Host '  OK：没有密钥/备份文件'
 
 Write-Host '── 4/4 打包 ──'
 if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
+Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force -CompressionLevel Optimal
 $z = Get-Item $zip
 Write-Host ("  完成: {0}  ({1:N0} 字节)" -f $z.Name, $z.Length)
 Remove-Item $stage -Recurse -Force

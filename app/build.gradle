@@ -49,8 +49,29 @@ android {
          *   WebView 垫片与插件自检去重排。不改任何功能行为。
          * 详见 CHANGELOG 的 v0.4.22-fz1。
          */
-        versionCode 74
-        versionName "0.4.22-fz1"
+        /*
+         * 0.4.23-fz1（本次）：体积与观感 —— release 开 R8 收缩（不混淆）+ 资源裁剪，
+         *   悬浮球 WebP 重编码省 955KB，插件包 gzip level 9，开屏动画重写为
+         *   Orbital Precision（收尾 600ms → 380ms，等待期 20fps 低功耗）。
+         * 详见 CHANGELOG 的 v0.4.23-fz1。
+         */
+        versionCode 75
+        versionName "0.4.23-fz1"
+
+        /*
+         * 只保留中文与英文两种语言资源。
+         *
+         * androidx.core 自带 70+ 种语言的 strings（各语言各一份），我们只用到 zh / en，
+         * 其余在打包时全部剔除，能直接省掉一块体积。纯减体积，不改运行时行为 ——
+         * 系统找不到匹配语言时回退到默认资源。
+         * 写法说明：用 addAll 而不是 `+= ['zh','en']`。
+         * AGP 8.10 的 DSL 里 resourceConfigurations 是「只读的 MutableSet」，
+         * Groovy 的 `a += list` 会先算出新集合再回写属性 —— 只读属性回写就炸
+         * ReadOnlyPropertyException（已用 Gradle 8.14.5 实测确认）。
+         * addAll 直接改那个可变的 Set，绕开回写，任何 AGP 8.x 都稳。
+         * 另：`resConfigs` 方法式写法在 AGP 8 已移除，不要用。
+         */
+        resourceConfigurations.addAll(['zh', 'en'])
     }
 
     signingConfigs {
@@ -98,15 +119,29 @@ android {
         }
         release {
             /*
-             * 刻意**不**开启 R8/混淆。
+             * 开启 R8 收缩（代码 + 资源），但**不混淆**。
              *
-             * 这个 App 靠 WebView 里的 @JavascriptInterface（DshAndroid）与页面通信，
-             * 混淆有可能把被反射调用的方法改掉，导致注入的「API Key（本机）」
-             * 和「📱 手机控制（本机）」两个入口静默失效。
-             * 收益（体积）远小于风险，所以保持关闭。
+             * 关键点：R8 = shrinking + optimization + obfuscation 三件事，这里只开前两件。
+             * proguard-rules.pro 里的 `-dontobfuscate` 把第三件彻底关掉，所以
+             * `@JavascriptInterface`（DshAndroid 那 23 个方法）和所有 App 自己的
+             * 类名/方法名保持原样，WebView 反射调用 100% 不受影响。
+             *
+             * 既然不混淆，R8 的价值就在于**删除第三方死代码**：
+             *   · commons-compress 1.26.2 —— 只为解 rootfs 的 .tar.gz，其余归档格式
+             *     （7z / xz / zstd / brotli / arj …）的实现类全被裁掉；
+             *   · androidx.core 1.13.1 —— 只为 FileProvider，其余组件（Notification、
+             *     Location、Text、Widget…）成片消失；
+             *   · kotlin-stdlib —— Shizuku 带进来的，未用到的扩展函数一并清除。
+             * 再加上 shrinkResources 清掉无引用的 drawable/layout/string，
+             * 单项 proguard-android-optimize.txt 做方法内联与常量折叠，整体约省 1.5–2.2MB。
+             *
+             * 之所以用 proguard-android-optimize.txt 而不是 proguard-android.txt：
+             * 前者才带 optimize 规则；后者仅 shrink。收缩必须配 `-dontobfuscate`，
+             * 否则就是我们最怕的那种"能编译、装上去、点了没反应"的静默故障。
              */
-            minifyEnabled false
-            shrinkResources false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (keystorePropsFile.exists()) {
                 signingConfig signingConfigs.release
             }
@@ -125,6 +160,36 @@ android {
      */
     buildFeatures {
         aidl true
+    }
+
+    /*
+     * 打包期剔除纯"许可证/元数据"文件。
+     *
+     * commons-compress 和 Shizuku 的 AAR 会把一堆 META-INF 文档塞进 APK，
+     * 它们对运行时毫无用处，却白占几百 KB（未压缩时更大）：
+     *   · DEPENDENCIES / LICENSE* / NOTICE* —— commons-compress 的法务文本；
+     *   · *.kotlin_module —— Kotlin 元数据，只有 Kotlin 反射编译器用得到，我们不反编译；
+     *   · androidx.*.version —— 只给 AGP 做版本冲突检查用，运行时不需要；
+     *   · kotlin/** 与 DebugProbesKt.bin —— kotlinx-coroutines 的调试探针；
+     *   · kotlin-tooling-metadata.json —— 构建期元数据。
+     * 注意：AGP 8 起 `packagingOptions` 已废弃，写法是 `packaging { resources { ... } }`。
+     * excludes 是只读的 MutableSet —— 和上面 resourceConfigurations 同理，
+     * 用 addAll 就地追加（`+=` 会回写只读属性而报 ReadOnlyPropertyException），
+     * 也不能用 `=` 整体覆盖。
+     */
+    packaging {
+        resources {
+            excludes.addAll([
+                    'META-INF/DEPENDENCIES',
+                    'META-INF/LICENSE*',
+                    'META-INF/NOTICE*',
+                    'META-INF/*.kotlin_module',
+                    'META-INF/androidx.*.version',
+                    'kotlin/**',
+                    'DebugProbesKt.bin',
+                    'kotlin-tooling-metadata.json'
+            ])
+        }
     }
 
     lint {

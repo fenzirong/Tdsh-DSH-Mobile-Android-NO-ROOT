@@ -4159,7 +4159,7 @@ public class MainActivity extends Activity {
                                 "npm_config_fetch_timeout=60000",
                                 "npm_config_fetch_retries=3",
                                 "npm_config_update_notifier=false",
-                                nodePath + "/npm", "install", "-g", "@deepseek-ai/dsh",
+                                nodePath + "/npm", "install", "-g", "@deepseek-ai/dsh@latest",
                                 "--no-audit", "--no-fund", "--loglevel=http"},
                                 libDir, sb, NPM_TIMEOUT_MS, NPM_IDLE_MS);
                     } catch (java.util.concurrent.TimeoutException te) {

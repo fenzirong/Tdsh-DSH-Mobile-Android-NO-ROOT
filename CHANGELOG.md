@@ -6,6 +6,33 @@
 
 ---
 
+## v0.4.24-fz1
+
+（`versionCode 75 → 76`。**只改首次初始化时的一条 npm 安装命令，不改任何功能行为** —— 同签名，可直接覆盖安装，
+容器、API Key、白名单都不动。）
+
+修的是**新用户第一次进不去**：装完 App、点初始化，日志里出现
+
+```
+npm error code ETARGET
+npm error notarget No matching version found for @deepseek-ai/dsh@*
+```
+
+`@deepseek-ai/dsh` 目前只发预发布版，`dist-tags.latest` 指向的也是预发布版本（如 `0.2.2-rc.5`）。
+npm 10+ 对**不带 tag** 的包名按 `*` 做 semver 匹配，而 `*` 默认不匹配任何预发布版本（`-rc.5` 这种），
+于是「明明包在仓库里，却报找不到版本」—— 一次装不上，用户就卡在初始化那一步。
+
+修法是把包名写成显式的 tag：`@deepseek-ai/dsh@latest`。带 `latest` 时 npm 走 tag 解析而不是 `*` 范围匹配，
+不再套 pre-release 排除规则：
+
+| | 命令 | 结果 |
+| --- | --- | --- |
+| 改前 | `npm install -g @deepseek-ai/dsh` | 按 `*` 匹配，跳过 `0.2.2-rc.5` → `ETARGET` |
+| 改后 | `npm install -g @deepseek-ai/dsh@latest` | 按 `latest` tag 解析 → 装上 `0.2.2-rc.5` |
+
+**兼容正式版**：等上游把 `latest` 指到正式版（如 `0.2.2` / `0.3.0`）之后，同一条命令照旧装正式版，
+不需要再改代码 —— 这里跟的是 tag，不是写死的版本号。
+
 ## v0.4.23-fz1
 
 （`versionCode 74 → 75`。**只动体积与开屏观感，不改任何功能行为** —— 同签名，可直接覆盖安装，

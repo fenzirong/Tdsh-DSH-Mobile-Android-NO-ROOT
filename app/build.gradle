@@ -55,8 +55,15 @@ android {
          *   Orbital Precision（收尾 600ms → 380ms，等待期 20fps 低功耗）。
          * 详见 CHANGELOG 的 v0.4.23-fz1。
          */
-        versionCode 75
-        versionName "0.4.23-fz1"
+        /*
+         * 0.4.24-fz1（本次）：修首次初始化安装 @deepseek-ai/dsh 报 ETARGET ——
+         *   @deepseek-ai/dsh 的 dist-tags.latest 是预发布版本（如 0.2.2-rc.5），
+         *   npm 10+ 对不带 tag 的包名按 * 匹配会跳过所有预发布版；显式写
+         *   @deepseek-ai/dsh@latest，预发布与正式版都能装上。
+         * 详见 CHANGELOG 的 v0.4.24-fz1。
+         */
+        versionCode 76
+        versionName "0.4.24-fz1"
 
         /*
          * 只保留中文与英文两种语言资源。
